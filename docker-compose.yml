@@ -1,0 +1,340 @@
+version: '3.8'
+
+# ============================================================
+# Distributed Database Lab
+# PostgreSQL (2PC + Sync Replication) + CockroachDB (Raft)
+# ============================================================
+
+networks:
+  pg_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+  crdb_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.0.0/24
+  monitoring_net:
+    driver: bridge
+
+volumes:
+  pg_primary_data:
+  pg_replica1_data:
+  pg_replica2_data:
+  crdb_node1_data:
+  crdb_node2_data:
+  crdb_node3_data:
+  prometheus_data:
+  grafana_data:
+
+# ============================================================
+# POSTGRESQL CLUSTER
+# Primary (read/write) + 2 Synchronous Replicas
+# Demonstrates: 2PC, strict consistency, synchronous replication
+# ============================================================
+services:
+
+  # --- PostgreSQL Primary ---
+  pg-primary:
+    image: postgres:15
+    container_name: pg-primary
+    hostname: pg-primary
+    environment:
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: pgpassword
+      POSTGRES_DB: labdb
+      POSTGRES_REPLICATION_USER: replicator
+      POSTGRES_REPLICATION_PASSWORD: replpassword
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - ./postgres/primary/conf/postgresql.conf:/etc/postgresql/postgresql.conf
+      - ./postgres/primary/conf/pg_hba.conf:/etc/postgresql/pg_hba.conf
+      - ./postgres/init:/docker-entrypoint-initdb.d
+      - ./postgres/scripts:/scripts
+    command: >
+      postgres
+        -c config_file=/etc/postgresql/postgresql.conf
+        -c hba_file=/etc/postgresql/pg_hba.conf
+    ports:
+      - "5432:5432"
+    networks:
+      pg_net:
+        ipv4_address: 172.20.0.10
+      monitoring_net:
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgadmin -d labdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # --- PostgreSQL Replica 1 (synchronous) ---
+  pg-replica1:
+    image: postgres:15
+    container_name: pg-replica1
+    hostname: pg-replica1
+    environment:
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: pgpassword
+      PGUSER: replicator
+      PGPASSWORD: replpassword
+      PGHOST: pg-primary
+    volumes:
+      - pg_replica1_data:/var/lib/postgresql/data
+      - ./postgres/replicas/conf/postgresql.conf:/etc/postgresql/postgresql.conf
+      - ./postgres/replicas/conf/pg_hba.conf:/etc/postgresql/pg_hba.conf
+      - ./postgres/scripts:/scripts
+    command: >
+      bash -c "
+        if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+          echo 'Initializing replica from primary...'
+          until pg_basebackup -h pg-primary -U replicator -D /var/lib/postgresql/data -P -Xs -R --checkpoint=fast; do
+            echo 'Waiting for primary...'
+            sleep 3
+          done
+          echo 'standby_mode=on' >> /var/lib/postgresql/data/recovery.conf 2>/dev/null || true
+        fi
+        postgres -c config_file=/etc/postgresql/postgresql.conf -c hba_file=/etc/postgresql/pg_hba.conf
+      "
+    ports:
+      - "5433:5432"
+    networks:
+      pg_net:
+        ipv4_address: 172.20.0.11
+      monitoring_net:
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # --- PostgreSQL Replica 2 (synchronous) ---
+  pg-replica2:
+    image: postgres:15
+    container_name: pg-replica2
+    hostname: pg-replica2
+    environment:
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: pgpassword
+      PGUSER: replicator
+      PGPASSWORD: replpassword
+      PGHOST: pg-primary
+    volumes:
+      - pg_replica2_data:/var/lib/postgresql/data
+      - ./postgres/replicas/conf/postgresql.conf:/etc/postgresql/postgresql.conf
+      - ./postgres/replicas/conf/pg_hba.conf:/etc/postgresql/pg_hba.conf
+      - ./postgres/scripts:/scripts
+    command: >
+      bash -c "
+        if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+          echo 'Initializing replica from primary...'
+          until pg_basebackup -h pg-primary -U replicator -D /var/lib/postgresql/data -P -Xs -R --checkpoint=fast; do
+            echo 'Waiting for primary...'
+            sleep 3
+          done
+        fi
+        postgres -c config_file=/etc/postgresql/postgresql.conf -c hba_file=/etc/postgresql/pg_hba.conf
+      "
+    ports:
+      - "5434:5432"
+    networks:
+      pg_net:
+        ipv4_address: 172.20.0.12
+      monitoring_net:
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # --- PostgreSQL Node 2 (independent, for 2PC coordinator target) ---
+  pg-node2:
+    image: postgres:15
+    container_name: pg-node2
+    hostname: pg-node2
+    environment:
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: pgpassword
+      POSTGRES_DB: bankdb_node2
+    volumes:
+      - ./postgres/init/init_node2.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./postgres/scripts:/scripts
+    ports:
+      - "5435:5432"
+    networks:
+      pg_net:
+        ipv4_address: 172.20.0.13
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgadmin -d bankdb_node2"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # --- PostgreSQL Node 3 (independent, for 2PC coordinator target) ---
+  pg-node3:
+    image: postgres:15
+    container_name: pg-node3
+    hostname: pg-node3
+    environment:
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: pgpassword
+      POSTGRES_DB: bankdb_node3
+    volumes:
+      - ./postgres/init/init_node3.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./postgres/scripts:/scripts
+    ports:
+      - "5436:5432"
+    networks:
+      pg_net:
+        ipv4_address: 172.20.0.14
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgadmin -d bankdb_node3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ============================================================
+  # COCKROACHDB CLUSTER (3 nodes)
+  # Raft consensus, serializable distributed transactions
+  # ============================================================
+
+  crdb-node1:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: crdb-node1
+    hostname: crdb-node1
+    command: >
+      start
+        --insecure
+        --store=node1
+        --listen-addr=crdb-node1:26257
+        --advertise-addr=crdb-node1:26257
+        --http-addr=crdb-node1:8080
+        --join=crdb-node1:26257,crdb-node2:26257,crdb-node3:26257
+        --cache=256MiB
+        --max-sql-memory=256MiB
+    volumes:
+      - crdb_node1_data:/cockroach/cockroach-data
+      - ./cockroachdb/scripts:/scripts
+      - ./cockroachdb/init:/init
+    ports:
+      - "26257:26257"
+      - "8080:8080"
+    networks:
+      crdb_net:
+        ipv4_address: 172.21.0.10
+      monitoring_net:
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health?ready=1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  crdb-node2:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: crdb-node2
+    hostname: crdb-node2
+    command: >
+      start
+        --insecure
+        --store=node2
+        --listen-addr=crdb-node2:26257
+        --advertise-addr=crdb-node2:26257
+        --http-addr=crdb-node2:8081
+        --join=crdb-node1:26257,crdb-node2:26257,crdb-node3:26257
+        --cache=256MiB
+        --max-sql-memory=256MiB
+    volumes:
+      - crdb_node2_data:/cockroach/cockroach-data
+      - ./cockroachdb/scripts:/scripts
+    ports:
+      - "26258:26257"
+      - "8081:8081"
+    networks:
+      crdb_net:
+        ipv4_address: 172.21.0.11
+      monitoring_net:
+    restart: unless-stopped
+
+  crdb-node3:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: crdb-node3
+    hostname: crdb-node3
+    command: >
+      start
+        --insecure
+        --store=node3
+        --listen-addr=crdb-node3:26257
+        --advertise-addr=crdb-node3:26257
+        --http-addr=crdb-node3:8082
+        --join=crdb-node1:26257,crdb-node2:26257,crdb-node3:26257
+        --cache=256MiB
+        --max-sql-memory=256MiB
+    volumes:
+      - crdb_node3_data:/cockroach/cockroach-data
+      - ./cockroachdb/scripts:/scripts
+    ports:
+      - "26259:26257"
+      - "8082:8082"
+    networks:
+      crdb_net:
+        ipv4_address: 172.21.0.12
+      monitoring_net:
+    restart: unless-stopped
+
+  # CockroachDB cluster initializer
+  crdb-init:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: crdb-init
+    command: >
+      bash -c "
+        sleep 10
+        ./cockroach init --insecure --host=crdb-node1:26257 || true
+        sleep 5
+        ./cockroach sql --insecure --host=crdb-node1:26257 < /init/init_crdb.sql || true
+        echo 'CockroachDB cluster initialized'
+      "
+    volumes:
+      - ./cockroachdb/init:/init
+    networks:
+      - crdb_net
+    depends_on:
+      - crdb-node1
+      - crdb-node2
+      - crdb-node3
+
+  # ============================================================
+  # MONITORING (Prometheus + Grafana)
+  # ============================================================
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - monitoring_net
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+    ports:
+      - "3000:3000"
+    networks:
+      - monitoring_net
+    depends_on:
+      - prometheus
+    restart: unless-stopped

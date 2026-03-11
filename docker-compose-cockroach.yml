@@ -1,0 +1,178 @@
+version: '3.8'
+
+# ============================================================
+# LAB: CockroachDB Distributed Database
+# 3-Node Cluster with Raft Consensus
+# Strict Consistency + Serializable Distributed Transactions
+# ============================================================
+
+networks:
+  crdb_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.0.0/16
+
+volumes:
+  crdb1_data:
+  crdb2_data:
+  crdb3_data:
+
+services:
+
+  # ─────────────────────────────────────────────
+  # COCKROACHDB NODE 1 (Bootstrap / Init node)
+  # ─────────────────────────────────────────────
+  crdb1:
+    image: cockroachdb/cockroach:v23.2.4
+    container_name: crdb1
+    hostname: crdb1
+    ports:
+      - "26257:26257"   # SQL port
+      - "8090:8080"     # Admin UI
+    volumes:
+      - crdb1_data:/cockroach/cockroach-data
+      - ./cockroach/init:/cockroach/init:ro
+    command: >
+      start
+        --advertise-addr=crdb1:26257
+        --http-addr=crdb1:8080
+        --join=crdb1:26257,crdb2:26257,crdb3:26257
+        --listen-addr=crdb1:26257
+        --insecure
+        --store=path=/cockroach/cockroach-data
+        --cache=256MiB
+        --max-sql-memory=256MiB
+        --logtostderr=WARNING
+    networks:
+      crdb_network:
+        ipv4_address: 172.21.0.10
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "cockroach", "node", "status", "--insecure", "--host=crdb1:26257"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+
+  # ─────────────────────────────────────────────
+  # COCKROACHDB NODE 2
+  # ─────────────────────────────────────────────
+  crdb2:
+    image: cockroachdb/cockroach:v23.2.4
+    container_name: crdb2
+    hostname: crdb2
+    ports:
+      - "26258:26257"
+      - "8091:8080"
+    volumes:
+      - crdb2_data:/cockroach/cockroach-data
+    command: >
+      start
+        --advertise-addr=crdb2:26257
+        --http-addr=crdb2:8080
+        --join=crdb1:26257,crdb2:26257,crdb3:26257
+        --listen-addr=crdb2:26257
+        --insecure
+        --store=path=/cockroach/cockroach-data
+        --cache=256MiB
+        --max-sql-memory=256MiB
+        --logtostderr=WARNING
+    networks:
+      crdb_network:
+        ipv4_address: 172.21.0.11
+    depends_on:
+      - crdb1
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "cockroach", "node", "status", "--insecure", "--host=crdb2:26257"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+
+  # ─────────────────────────────────────────────
+  # COCKROACHDB NODE 3
+  # ─────────────────────────────────────────────
+  crdb3:
+    image: cockroachdb/cockroach:v23.2.4
+    container_name: crdb3
+    hostname: crdb3
+    ports:
+      - "26259:26257"
+      - "8092:8080"
+    volumes:
+      - crdb3_data:/cockroach/cockroach-data
+    command: >
+      start
+        --advertise-addr=crdb3:26257
+        --http-addr=crdb3:8080
+        --join=crdb1:26257,crdb2:26257,crdb3:26257
+        --listen-addr=crdb3:26257
+        --insecure
+        --store=path=/cockroach/cockroach-data
+        --cache=256MiB
+        --max-sql-memory=256MiB
+        --logtostderr=WARNING
+    networks:
+      crdb_network:
+        ipv4_address: 172.21.0.12
+    depends_on:
+      - crdb1
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "cockroach", "node", "status", "--insecure", "--host=crdb3:26257"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+
+  # ─────────────────────────────────────────────
+  # CLUSTER INIT - runs once to bootstrap
+  # ─────────────────────────────────────────────
+  crdb_init:
+    image: cockroachdb/cockroach:v23.2.4
+    container_name: crdb_init
+    networks:
+      crdb_network:
+        ipv4_address: 172.21.0.5
+    volumes:
+      - ./cockroach/init:/cockroach/init:ro
+    command: >
+      bash -c "
+        sleep 10 &&
+        cockroach init --insecure --host=crdb1:26257 || true &&
+        sleep 5 &&
+        cockroach sql --insecure --host=crdb1:26257 < /cockroach/init/schema.sql &&
+        echo '✅ CockroachDB cluster initialized!'
+      "
+    depends_on:
+      - crdb1
+      - crdb2
+      - crdb3
+    restart: on-failure
+
+  # ─────────────────────────────────────────────
+  # LAB RUNNER for CockroachDB tests
+  # ─────────────────────────────────────────────
+  crdb_lab_runner:
+    image: python:3.12-slim
+    container_name: crdb_lab_runner
+    working_dir: /lab
+    environment:
+      CRDB1_HOST: crdb1
+      CRDB2_HOST: crdb2
+      CRDB3_HOST: crdb3
+      CRDB_PORT: 26257
+    volumes:
+      - ./cockroach/scripts:/lab/scripts:ro
+      - ./shared:/lab/shared:ro
+    command: >
+      bash -c "
+        pip install psycopg2-binary tabulate colorama sqlalchemy --quiet &&
+        echo '✅ CockroachDB Lab Runner ready.' &&
+        tail -f /dev/null
+      "
+    networks:
+      crdb_network:
+        ipv4_address: 172.21.0.30
+    depends_on:
+      - crdb_init
+    restart: unless-stopped

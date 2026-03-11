@@ -1,0 +1,31 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "Coordinator (pg_coordinator)",
+      "Group": "Distributed Lab",
+      "Host": "pg_coordinator",
+      "Port": 5432,
+      "MaintenanceDB": "coordinator_db",
+      "Username": "admin",
+      "SSLMode": "prefer"
+    },
+    "2": {
+      "Name": "Node 1 - Accounts (pg_node1)",
+      "Group": "Distributed Lab",
+      "Host": "pg_node1",
+      "Port": 5432,
+      "MaintenanceDB": "node1_db",
+      "Username": "admin",
+      "SSLMode": "prefer"
+    },
+    "3": {
+      "Name": "Node 2 - Orders (pg_node2)",
+      "Group": "Distributed Lab",
+      "Host": "pg_node2",
+      "Port": 5432,
+      "MaintenanceDB": "node2_db",
+      "Username": "admin",
+      "SSLMode": "prefer"
+    }
+  }
+}
